@@ -16,6 +16,9 @@ ERROR = "invalid canonical form"
 STAGES = ("parse", "scope", "reference", "canonical", "digest", "issue")
 MAX_NS = 4
 MAX_ATTRS = 8
+MAX_COMMENTS = 4
+MAX_COMMENT_LEN = 64
+MAX_ATTR_VALUE = 64
 MAX_SKEW = 120
 MAX_AGE_LOW = 60
 MAX_AGE_HIGH = 3600
@@ -154,9 +157,12 @@ def resolve_scope(parsed, envelope):
     element = _object(env["assertion"], ("tag", "attrs"), ("text", "comments"))
     tag = _text(element["tag"], 64, 3)
     prefix, local = _split(tag)
+    # The prefix is only a spelling for the declared address: it must name a
+    # declaration in the document scope, and the declared address (never the
+    # prefix letter itself) must equal the policy assertion namespace.
     if prefix not in scope:
-        return _skip("scope", "unbound")
-    uri = "urn:saml" if prefix == "s" else scope[prefix]
+        _fail()
+    uri = scope[prefix]
     if uri != parsed["assertion_ns"]:
         return _skip("scope", "namespace")
     state = dict(parsed)
@@ -190,7 +196,9 @@ def bind_reference(scoped, envelope):
             identifiers.append(value)
     if len(identifiers) != 1:
         _fail()
-    if reference.lower() != identifiers[0].lower():
+    # The reference must equal the element identifier byte for byte, including
+    # case; case folding would bind a different identifier.
+    if reference != identifiers[0]:
         return _skip("reference", "reference")
     state = dict(scoped)
     state.update(
@@ -209,42 +217,61 @@ def bind_reference(scoped, envelope):
 
 
 def canonicalize(bound, envelope):
-    """Emit the canonical form: namespaces by uri, attributes by name tuple."""
+    """Emit the canonical form: namespaces by uri, attributes by name tuple.
+
+    The form is semantic, not lexical: prefix spelling never appears in it,
+    namespace declarations are included only when actually used and sorted by
+    address (duplicate addresses fold), attributes sort by
+    ``(namespace uri, local name)`` and duplicate tuples are illegal, body
+    whitespace is trimmed and folded, and comments never enter the form
+    (their count and length are still bounded).
+    """
     if bound.get("state") != "bound":
         return bound
-    element = envelope["assertion"]
-    declarations = {bound["tag_uri"]}
+    element = _object(envelope["assertion"], ("tag", "attrs"), ("text", "comments"))
+    scope = bound["scope"]
+
+    comments = element.get("comments", [])
+    for comment in _items(comments, 0, MAX_COMMENTS):
+        _text(comment, MAX_COMMENT_LEN, 0)
+
+    used_uris = {bound["tag_uri"]}
     triples = []
+    seen_keys = set()
     for item in _items(element["attrs"], 0, MAX_ATTRS):
         pair = _items(item, 2, 2)
         name = _text(pair[0], 64)
-        value = _text(pair[1], 64, 0)
+        value = _text(pair[1], MAX_ATTR_VALUE, 0)
         prefix, local = _split(name)
         if prefix:
-            if prefix not in bound["scope"]:
+            if prefix not in scope:
                 _fail()
-            uri = bound["scope"][prefix]
-            declarations.add(uri)
+            uri = scope[prefix]
+            used_uris.add(uri)
         else:
             uri = ""
+        key = (uri, local)
+        if key in seen_keys:
+            # Same namespace address and local name twice is an ambiguous
+            # document regardless of the prefix spellings used.
+            _fail()
+        seen_keys.add(key)
         triples.append((uri, local, value))
-    triples.sort(key=lambda entry: entry[1])
-    keys = [(entry[0], entry[1]) for entry in triples]
-    if len(keys) > MAX_ATTRS:
-        _fail()
+    triples.sort(key=lambda entry: (entry[0], entry[1]))
+
     text = element.get("text", "")
     if not isinstance(text, str) or not text.isascii():
         _fail()
-    comments = "|".join(element.get("comments", []))
-    for item in _items(element.get("comments", []), 0, 4):
-        _text(item, 64, 0)
+    normalized_text = _normalize(text)
+
     parts = ["E:%s:%s" % (bound["tag_uri"], bound["local"])]
-    for uri in sorted(set(bound["scope"].values())):
+    for uri in sorted(used_uris):
         parts.append("N:%s" % uri)
-    for uri, local, value in triples:
-        parts.append("A:%s:%s=%s" % (uri, local, value))
-    parts.append("T:" + text)
-    parts.append("C:" + comments)
+    for uri, local_name, value in triples:
+        parts.append("A:%s:%s=%s" % (uri, local_name, value))
+    parts.append("T:" + normalized_text)
+    # Comments are validated above but never contribute to the signed form.
+    parts.append("C:")
     state = dict(bound)
     state.update(
         {
@@ -258,18 +285,23 @@ def canonicalize(bound, envelope):
 
 
 def verify_digest(canonical_state, envelope):
-    """Compare the declared digest and the signature over the canonical form."""
+    """Compare the declared digest and the signature over the canonical form.
+
+    Both comparisons cover the complete declared value via constant-time
+    comparison; a prefix or length check alone never constitutes a match.
+    """
     if canonical_state.get("state") != "canonical":
         return canonical_state
     declared = canonical_state["declared"]
     if HEX64.match(declared["digest"]) is None or HEX64.match(declared["value"]) is None:
         _fail()
-    digest = hashlib.sha256(canonical_state["canonical"].encode("ascii")).hexdigest()
-    if len(declared["digest"]) != 64:
+    canonical = canonical_state["canonical"]
+    digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()
+    if not hmac.compare_digest(digest, declared["digest"]):
         return _skip("digest", "digest")
     expect = hmac.new(
         canonical_state["key"],
-        canonical_state["reference"].encode("ascii"),
+        canonical.encode("ascii"),
         hashlib.sha256,
     ).hexdigest()
     if not hmac.compare_digest(expect, declared["value"]):
